@@ -9,6 +9,10 @@
 #include <Ticker.h>
 #include <ModbusMaster.h>
 #include <PubSubClient.h>
+#include <LittleFS.h>
+#include <ESPmDNS.h>
+#include <ElegantOTA.h>
+#include <esp_task_wdt.h>
 
 WebServer server(80);
 Preferences pref;
@@ -17,9 +21,6 @@ Ticker ModbusTicker;
 
 WiFiClient espclient;
 PubSubClient client(espclient);
-
-const char* ssid = "Dialog 4G";
-const char* password = "N3GH5125L3M";
 
 const char* mqtt_broker = "broker.emqx.io";
 const int mqtt_port = 1883;
@@ -61,6 +62,9 @@ int SDA_1 = 16;
 int SCL_1 = 17;
 int SDA_2 = 18;
 int SCL_2 = 21;
+
+// reset button
+int resetBTN = 41;
 
 // RS485 MAX485
 int DE_RE = 40;
@@ -137,16 +141,15 @@ int sensorTypes[4] = {0,0,0,0};
 int LastSensorType[4] ={0,0,0,0};
 int LastSwitchType[4] ={0,0,0,0};
 
-int SlaveIdArray[10];
-int TempArray[10];
-int HumArray[10];
+int SlaveIdArray[20];
+int TempArray[20];
+int HumArray[20];
 String modbusJsonCache = "{}";
 int array_0[4] = {0,0,0,0};
 
 int LastChannelState[6];
 int LastChannelTCH[6];
 int LastChannelAC[6];
-
 
 int channels[6];
 String direction[6];
@@ -160,7 +163,20 @@ int state_Array[6];
 int targetChannel_Array[6];
 int actionBuffer_Array[6];
 
-char modbusJson_data[256]; // modbus data mqtt 
+char modbusJson_data[256]; // modbus data mqtt
+bool hasIIC;
+bool has485;
+
+char subTopic[100];
+char pubRelays[100];
+char pubDIO[100];
+char pubIICenv[100];
+char pubIICconfig[100];
+char pubModenv[100];
+
+String macString;
+char MAC[50];
+bool isMAC = LOW;
 
 void enbaleTransmissoin(){
   digitalWrite(DE_RE,HIGH);
@@ -169,6 +185,26 @@ void enbaleTransmissoin(){
 void enableReading(){
   digitalWrite(DE_RE,LOW);
 }
+
+// handle file root
+void handleFileRoot(){
+  File file = LittleFS.open("/index.html","r");
+  if(!file){
+    server.send(404,"text/plain","index not found");
+    return;
+  }
+  server.streamFile(file,"text/html");
+  file.close();
+}
+
+String SSID;
+String PSW;
+bool apEnable = LOW;
+
+//rst button 
+unsigned long pressTime = 0;
+unsigned long releaseTime = 0;
+bool lastStatebtn = HIGH;
 
 void setup(){
 
@@ -197,20 +233,72 @@ void setup(){
   pinMode(switch_3, INPUT_PULLUP);
   pinMode(switch_4, INPUT_PULLUP);
 
-  WiFi.begin(ssid,password);
+  //reset button
+  pinMode(resetBTN,INPUT_PULLUP);
 
-  while(WiFi.status() != WL_CONNECTED){
-    delay(500);
+  // Configure the Watchdog Timer for 10 seconds (10000 ms) new arduino ide
+  /*
+  esp_task_wdt_config_t twdt_config = {
+    .timeout_ms = 10000,          // Timeout in milliseconds
+    .idle_core_mask = (1 << 0) | (1 << 1), // Monitor both CPU cores (or use 1 << 0 for core 0 only)
+    .trigger_panic = true         // Reboot the ESP32 if timeout is reached
+  };*/
+
+  esp_task_wdt_init(10,true); // init watchdog true = esp restart // old arduino version
+  esp_task_wdt_add(NULL);
+
+  // little fs
+  if(!LittleFS.begin(false)){
+    Serial.println("file mount failed");
+    return;
   }
 
-  if(WiFi.status() == WL_CONNECTED){
-    Serial.print(WiFi.localIP());
+  //  WiFi config
+  pref.begin("WiFiconfig",true);
+  SSID = pref.getString("SSID");
+  PSW = pref.getString("PSW");
+  pref.end();
+
+  if(SSID.length() > 0 && PSW.length() > 0){
+    WiFi.begin(SSID.c_str(),PSW.c_str());
+
+    unsigned long start = millis();
+    while(WiFi.status() != WL_CONNECTED && millis()-start < 15000){
+      Serial.println(".");
+      delay(500);
+    }
+
+    if(WiFi.status() == WL_CONNECTED){
+      Serial.print(WiFi.localIP());
+
+      macString = WiFi.macAddress();
+      macString.toCharArray(MAC, sizeof(MAC));
+      Serial.println(MAC);
+      isMAC = HIGH;
+    }
+    else{
+      WiFi.softAP("LX100");
+    }
   }
+  else{
+    WiFi.softAP("LX100"); // enable AP
+  }
+
+  updateTopic();
+
+
+  if(!MDNS.begin("monoleaf")){ // mDNS
+    return;
+  }
+  MDNS.addService("_http","_tcp",80);
 
   client.setServer(mqtt_broker,mqtt_port);
   client.setCallback(callback);
 
-  SoftAP();
+  ElegantOTA.begin(&server);
+  //ElegantOTA.setAuth("laksindu", "1234");
+
+  startAP();
   GetData();
 
   GetExIo();
@@ -238,12 +326,16 @@ void setup(){
     ScanBus();
   }
 
+  pref.begin("I2C_auto",true);
+  hasIIC = pref.getBool("hasIIC",false);
+  pref.end();
 
+  pref.begin("Modbus_auto",true);
+  has485 = pref.getBool("has485",false);
+  pref.end();
 
-  //ModbusTicker.attach(2.0,Modbus);
-
-  //ReadI2Cticker.attach(2.0,ReadI2C);
 }
+
 unsigned long lastModbusMillis = 0;
 const long modbusInterval = 5000;
 
@@ -253,18 +345,47 @@ const long IICInterval = 2000;
 unsigned long lastReconnect = 0;
 const long retry = 5000;
 
+//unsigned long WiFiReconnect = 0;
+bool apActive;
+
 void loop(){
 
+  esp_task_wdt_reset();// watchdog feeding
+
+  ElegantOTA.loop();
   server.handleClient();
   InbuiltSwitch();
   ExIoControl();
-  RunModbusAutomation();
-  RunIIcAutomation();
+  // RunModbusAutomation();
+  //RunIIcAutomation();
+
+  rstBTN();
+
+  if(hasIIC){ // none blocking i2c automation
+    RunIIcAutomation();
+  }
+
+  if(has485){ // none blocking rs485 automation
+    RunModbusAutomation();
+  }
+
+  if(WiFi.status() == WL_CONNECTED){
+      if(apActive){
+        WiFi.softAPdisconnect(true);
+        apActive = false;
+      }
+    }
+    else {
+      if(!apActive){
+        WiFi.softAP("lx100");
+        apActive = true;
+      }
+  }
 
   if (millis() - lastModbusMillis >= modbusInterval) {
     lastModbusMillis = millis();
     Modbus();
-    if(WiFi.status() == WL_CONNECTED){
+    if(WiFi.status() == WL_CONNECTED && client.connected()){
       MQTT_modbus_env(); // Modbus data transmission
     }
 
@@ -274,21 +395,24 @@ void loop(){
     lastIICMillis = millis();
     ReadData(); // I2C_Sensor.ino
 
-    if(WiFi.status() == WL_CONNECTED){
+    if(WiFi.status() == WL_CONNECTED && client.connected()){
       MQTT_I2C_Sending(); // I2C mqtt transmission
     }
 
   }
 
-  if(!client.connected()){
-    if(millis() - lastReconnect >= retry){
-      lastReconnect = millis();
-      reconnect();
+  if(WiFi.status() == WL_CONNECTED){
+    if(!client.connected()){
+      if(millis() - lastReconnect >= retry){
+        lastReconnect = millis();
+        reconnect();
+      }
+    }
+    else{
+      client.loop();
     }
   }
-  else{
-    client.loop();
-  }
+
 
 
   
@@ -313,6 +437,10 @@ void callback(char* topic, byte* payload, unsigned long lenght){
     int sensor_id = doc["sensor_id"];
 
     if(type == "relay"){
+      if(target_relay < 1 || target_relay > 4) {
+        return; // Ignore invalid relay targets to prevent crashing
+      }
+
       bool* RelayOUT[4] = {&RelayOUT_1,&RelayOUT_2,&RelayOUT_3,&RelayOUT_4};
       int relays[4] = {1,2,4,5};
       *RelayOUT[target_relay -1] = state;
@@ -357,44 +485,47 @@ void MQTT_Relays(){ // relay states
 
   char buffer[256];
   serializeJson(doc,buffer);
-  client.publish("lx100/test/relays",buffer);
+  client.publish(pubRelays,buffer);
 
 }
 
 void MQTT_LAST_DIO(){ // DIO states
   GetToggelEx();
-  client.publish("lx100/test/DIO",ExIoBuffer);
+  client.publish(pubDIO,ExIoBuffer);
 }
 
 void MQTT_I2C_Sending(){ // i2c env data (MQTT)
   ReadI2C();
-  client.publish("lx100/test/iic_env",I2csendingBuffer);
+  client.publish(pubIICenv,I2csendingBuffer);
 }
 
 void MQTT_I2C_Config(){ // i2c config data ( sending ) (MQTT)
   sendI2Cdata();
-  client.publish("lx100/test/iic_config",I2cConfigBuffer);
+  client.publish(pubIICconfig,I2cConfigBuffer);
 }
 
 void MQTT_modbus_env(){
-  client.publish("lx100/test/modbus_env",modbusJson_data);
+  client.publish(pubModenv,modbusJson_data);
 }
 
 void reconnect(){
   while(!client.connected()){
+
+    esp_task_wdt_reset(); // watchdog feeding
+
     Serial.println("MQTT connecting");
 
     if(client.connect("lx100")){
       Serial.println("MQTT connected");
-      client.subscribe("lx100/test/sub");
-      client.publish("lx100/test/pub","online");
+      client.subscribe(subTopic);
+      //client.publish("lx100/test/pub","online");
       MQTT_Relays();
       MQTT_LAST_DIO();
       MQTT_I2C_Config();
     }
     else{
       Serial.println("MQTT connection failed");
-      delay(5000);
+      //delay(5000);
     }
   }
 }
@@ -466,9 +597,67 @@ void InbuiltSwitch(){
     
 }
 
-void SoftAP(){
- // WiFi.softAP("HomePLC");
- // Serial.print("IP is : " +WiFi.softAPIP().toString());
+void startAP(){
+
+  server.on("/",HTTP_GET,handleFileRoot); // stream web dashboard
+
+  server.on("/WiFiconfig",HTTP_POST,[](){ // wifi config
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    String SSID = server.arg("SSID");
+    String PSW = server.arg("PSW");
+
+    if(SSID.length() > 0 && PSW.length() > 0){
+      pref.begin("WiFiconfig",false);
+      pref.putString("SSID",SSID);
+      pref.putString("PSW",PSW);
+      pref.end();
+
+      Serial.println(SSID);
+      Serial.println(PSW);
+
+      delay(2000);
+      ESP.restart();
+
+      server.send(200,"text/plian","ok");
+    }
+    else{
+      server.send(200,"text/plian","error");
+    }
+  });
+
+
+  //reset device
+  server.on("/reset",HTTP_POST,[](){
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    String value = server.arg("value");
+
+    if(value == "reset"){
+      server.send(200,"text/plain","ok");
+      
+      const char* namespaces[] = {"WiFiconfig","RelayStorage","Storage0","I2C_BUS","ModCount","ExIO","Modbus_auto","I2C_auto","Storage_1","hasIIC","has485"};
+      for(const char* ns : namespaces){
+        pref.begin(ns,false);
+        pref.clear();
+        pref.end();
+      }
+      delay(2000);
+      ESP.restart();
+    }
+  });
+
+
+  server.on("/MAC",HTTP_GET,[](){
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    if(isMAC){
+      server.send(200,"text/plain",macString);
+    }
+  });
+  
+  server.on("/version",HTTP_GET,[](){ // firmware virsion
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(200,"text/plain","v1.0.0");
+  });
+
 
   server.on("/relay",HTTP_GET,[](){
     server.sendHeader("Access-Control-Allow-Origin", "*");
@@ -1137,6 +1326,10 @@ void I2Cautomation(){
   pref.putString("BUS_2_Condition",BUS_2_Condition);
   pref.putString("B_2_type",B_2_type);
 
+  if(BUS_1_relay > 0 || BUS_2_relay > 0){
+    pref.putBool("hasIIC",true);
+  }
+
   pref.end();
 
   RunIIcAutomation();
@@ -1287,6 +1480,10 @@ void Modbus(){
   JsonDocument doc;
 
   for(int id = 2; id <= (count+1); id++){
+
+    esp_task_wdt_reset(); // watchdog feeding
+    //if(id >=20) break;
+
     node.begin(id,Serial1);
     results = node.readInputRegisters(0x0001,2);
 
@@ -1309,8 +1506,8 @@ void Modbus(){
     }
     yield();
   }
-    serializeJson(doc,modbusJsonCache);
-    serializeJson(doc,modbusJson_data);
+    serializeJson(doc,modbusJsonCache); // http
+    serializeJson(doc,modbusJson_data); // mqtt
 }
 
 void handleModbusRequest() {
@@ -1323,6 +1520,11 @@ void GetModbusAutomation(){
   String data = server.arg("plain");
 
   pref.begin("Modbus_auto",false);
+
+  if(data.length() > 0){
+    pref.putBool("has485",true);
+  }
+
   pref.putString("auto_data",data);
   pref.end();
 
@@ -1347,6 +1549,7 @@ void RunModbusAutomation(){
 
   JsonDocument doc;
   DeserializationError error = deserializeJson(doc,savedJson);
+  if(error) return;
 
   int array_1[4] = {1,2,4,5};
   bool* RelayOUT[4] = {&RelayOUT_1,&RelayOUT_2,&RelayOUT_3,&RelayOUT_4};
@@ -1354,6 +1557,11 @@ void RunModbusAutomation(){
   JsonArray automation = doc["modbus_automations"];
   for(JsonObject item : automation){
     int sensorId = item["id"];
+
+    if(sensorId < 0 || sensorId >= 20){
+      continue;
+    }
+
     int relay = item["relay"];
     int thresh = item["thresh"];
     String metric = item["metric"];
@@ -1390,3 +1598,52 @@ void RunModbusAutomation(){
 
   }
 }
+
+void updateTopic(){
+  snprintf(subTopic,100,"lx100/%s/sub",MAC); // subscribe topic
+  snprintf(pubRelays,100,"lx100/%s/relays",MAC);
+  snprintf(pubDIO,100,"lx100/%s/DIO",MAC);
+  snprintf(pubIICenv,100,"lx100/%s/iic_env",MAC);
+  snprintf(pubIICconfig,100,"lx100/%s/iic_config",MAC);
+  snprintf(pubModenv,100,"lx100/%s/modbus_env",MAC);
+}
+
+void rstBTN(){
+  int btncurrentState = digitalRead(resetBTN);
+
+  if(lastStatebtn == HIGH && btncurrentState == LOW){
+    pressTime = millis();
+  }
+  else if(lastStatebtn == LOW && btncurrentState == HIGH){
+    releaseTime = millis();
+
+    unsigned long pressDuration = releaseTime - pressTime;
+
+  
+    if(pressDuration >= 5000){
+        const char* namespaces[] = {"WiFiconfig","RelayStorage","Storage0","I2C_BUS","ModCount","ExIO","Modbus_auto","I2C_auto","Storage_1","hasIIC","has485"};
+        for(const char* ns : namespaces){
+          pref.begin(ns,false);
+          pref.clear();
+          pref.end();
+        }
+        ESP.restart(); 
+    }
+    else if(pressDuration >= 50){
+       ESP.restart();
+    }
+  }
+
+  lastStatebtn = btncurrentState;
+
+}
+
+
+// mqtt unique ID ( esp MAC address ) - Done
+// reset switch - Done
+// OTA - Done
+// watchdog - Done
+// 1 wire
+// RS485 config data sending
+
+//v 1.0.0
