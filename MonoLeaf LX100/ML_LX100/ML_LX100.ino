@@ -12,12 +12,26 @@
 #include <LittleFS.h>
 #include <ESPmDNS.h>
 #include <ElegantOTA.h>
-#include <esp_task_wdt.h>
+//#include <esp_task_wdt.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <FastLED.h>
+//#include <ESP32Ping.h>
+
+//const IPAddress remote_ping(8,8,8,8);
+
+#define NUM_LED 1
+#define DATA_PIN 48 
+CRGB leds[NUM_LED];
 
 WebServer server(80);
 Preferences pref;
 ModbusMaster node;
 Ticker ModbusTicker;
+
+const int onewirePIN = 9;
+OneWire onewire(onewirePIN);
+DallasTemperature sensor(&onewire);
 
 WiFiClient espclient;
 PubSubClient client(espclient);
@@ -35,7 +49,7 @@ int relay_4 = 5;
 int switch_1 = 6;
 int switch_2 = 7;
 int switch_3 = 8;
-int switch_4 = 9;
+int switch_4 = 42;
 
 // States
 bool Relay_1 = false;
@@ -83,13 +97,31 @@ int hum_bus_2;
 int air_bus_1;
 int air_bus_2;
 
+
+//ds18b20
+float TempC;
+float TempF;
+
+int OWtempRange;
+int OWrelay;
+String OWcondition;
+
 String I2cSendingJSON; // for http
 char I2csendingBuffer[256]; // for mqtt
 
 String I2cConfigJSON; // for http
 char I2cConfigBuffer[265];
 
+String OWsendingJSON; // for http
+char OWsendingBuffer[256]; // for mqtt
+
+String OWconfigJson; // for http
+char OWconfigBuffer[256]; // for mqtt
+
 String GETi2cJsonAuto; // for http (get config)
+String GETowJsonAuto;
+
+bool isDSB = false;
 
 int Ch1_TCH;
 int Ch2_TCH;
@@ -173,6 +205,8 @@ char pubDIO[100];
 char pubIICenv[100];
 char pubIICconfig[100];
 char pubModenv[100];
+char pubOWenv[100];
+char pubOWconfig[100];
 
 String macString;
 char MAC[50];
@@ -200,6 +234,7 @@ void handleFileRoot(){
 String SSID;
 String PSW;
 bool apEnable = LOW;
+bool hasInternet = LOW;
 
 //rst button 
 unsigned long pressTime = 0;
@@ -222,6 +257,7 @@ void setup(){
 
   Wire.begin(SDA_1,SCL_1,100000);
   Wire1.begin(SDA_2,SCL_2,100000);
+  sensor.begin();
 
   pinMode(relay_1, OUTPUT);
   pinMode(relay_2, OUTPUT);
@@ -244,14 +280,18 @@ void setup(){
     .trigger_panic = true         // Reboot the ESP32 if timeout is reached
   };*/
 
-  esp_task_wdt_init(10,true); // init watchdog true = esp restart // old arduino version
-  esp_task_wdt_add(NULL);
+//  esp_task_wdt_init(10,true); // init watchdog true = esp restart // old arduino version
+//  esp_task_wdt_add(NULL);
 
   // little fs
   if(!LittleFS.begin(false)){
     Serial.println("file mount failed");
     return;
   }
+
+  // status led
+  FastLED.addLeds<WS2812B, DATA_PIN, GRB>(leds,NUM_LED);
+  FastLED.setBrightness(50);
 
   //  WiFi config
   pref.begin("WiFiconfig",true);
@@ -264,12 +304,16 @@ void setup(){
 
     unsigned long start = millis();
     while(WiFi.status() != WL_CONNECTED && millis()-start < 15000){
-      Serial.println(".");
+      Serial.print(".");
+      leds[0] = CRGB::Yellow;
+      FastLED.show();
       delay(500);
     }
 
     if(WiFi.status() == WL_CONNECTED){
       Serial.print(WiFi.localIP());
+      leds[0] = CRGB::Blue;
+      FastLED.show();
 
       macString = WiFi.macAddress();
       macString.toCharArray(MAC, sizeof(MAC));
@@ -278,10 +322,14 @@ void setup(){
     }
     else{
       WiFi.softAP("LX100");
+      leds[0] = CRGB::Green;
+      FastLED.show();
     }
   }
   else{
     WiFi.softAP("LX100"); // enable AP
+    leds[0] = CRGB::Green;
+    FastLED.show();
   }
 
   updateTopic();
@@ -291,6 +339,21 @@ void setup(){
     return;
   }
   MDNS.addService("_http","_tcp",80);
+
+/*
+  if(Ping.ping(remote_ping)){
+    hasInternet = HIGH;
+    Serial.println("has internet");
+  }
+  else{
+    hasInternet = LOW;
+    Serial.println("no internet");
+  }
+
+  if(hasInternet){
+    client.setServer(mqtt_broker,mqtt_port);
+    client.setCallback(callback);
+  }*/
 
   client.setServer(mqtt_broker,mqtt_port);
   client.setCallback(callback);
@@ -334,6 +397,29 @@ void setup(){
   has485 = pref.getBool("has485",false);
   pref.end();
 
+  // saved ds18b20 data (config)
+  /*
+  pref.begin("OWdata",true);
+  OWtempRange = pref.getInt("tempRange");
+  OWrelay = pref.getInt("relay");
+  OWcondition = pref.getString("condition");
+  pref.end();*/
+
+  byte adr[8];
+  onewire.reset_search();
+  if(onewire.search(adr)){
+    isDSB = true;
+  }
+  else{
+    isDSB = false;
+  }
+
+  if(isDSB){
+    getSavedOW();
+  }
+
+
+
 }
 
 unsigned long lastModbusMillis = 0;
@@ -345,12 +431,18 @@ const long IICInterval = 2000;
 unsigned long lastReconnect = 0;
 const long retry = 5000;
 
+unsigned long lastOneWireMillis = 0;
+const long OneWireIntervel = 2000;
+
 //unsigned long WiFiReconnect = 0;
 bool apActive;
 
+unsigned long lastPing = 0;
+const long retryPing = 5000;
+
 void loop(){
 
-  esp_task_wdt_reset();// watchdog feeding
+ // esp_task_wdt_reset();// watchdog feeding
 
   ElegantOTA.loop();
   server.handleClient();
@@ -369,23 +461,48 @@ void loop(){
     RunModbusAutomation();
   }
 
+  if(isDSB){
+   runOWauto();
+  }
+
   if(WiFi.status() == WL_CONNECTED){
       if(apActive){
         WiFi.softAPdisconnect(true);
         apActive = false;
+        leds[0] = CRGB::Blue;
+        FastLED.show();
       }
     }
     else {
       if(!apActive){
         WiFi.softAP("lx100");
         apActive = true;
+        leds[0] = CRGB::Purple;
+        FastLED.show();
       }
   }
+
+/*
+  if(millis() - lastPing >= retryPing){
+    lastPing = millis();
+    if(WiFi.status() == WL_CONNECTED && hasInternet){
+      if(Ping.ping(remote_ping)){
+        hasInternet = HIGH;
+      }
+      else{
+        hasInternet = LOW;
+      }
+    }
+    else{
+        hasInternet = LOW;
+    }
+  }*/
+
 
   if (millis() - lastModbusMillis >= modbusInterval) {
     lastModbusMillis = millis();
     Modbus();
-    if(WiFi.status() == WL_CONNECTED && client.connected()){
+    if(has485 && WiFi.status() == WL_CONNECTED && client.connected()){ // add has485
       MQTT_modbus_env(); // Modbus data transmission
     }
 
@@ -401,6 +518,14 @@ void loop(){
 
   }
 
+  if(millis() - lastOneWireMillis >= OneWireIntervel){
+    lastOneWireMillis = millis();
+    readOnewire();
+    if(isDSB && WiFi.status() == WL_CONNECTED && client.connected()){
+      MQTT_OW_read();
+    }
+  }
+
   if(WiFi.status() == WL_CONNECTED){
     if(!client.connected()){
       if(millis() - lastReconnect >= retry){
@@ -412,9 +537,6 @@ void loop(){
       client.loop();
     }
   }
-
-
-
   
 }
 
@@ -470,6 +592,12 @@ void callback(char* topic, byte* payload, unsigned long lenght){
       MQTT_I2C_Config();
     }
     
+    if(type == "OW"){
+      GETowJsonAuto = JsonData;
+      saveOWauto();
+      sendOWconfig_MQTT();
+      //sendOWconfig_HTTP();
+    }
 
   }
 
@@ -508,15 +636,30 @@ void MQTT_modbus_env(){
   client.publish(pubModenv,modbusJson_data);
 }
 
+
+void MQTT_OW_read(){
+  //readOnewire();
+  client.publish(pubOWenv,OWsendingBuffer);
+}
+
+void sendOWconfig_MQTT(){
+  getSavedOW();
+  client.publish(pubOWconfig,OWconfigBuffer);
+}
+
 void reconnect(){
   while(!client.connected()){
 
-    esp_task_wdt_reset(); // watchdog feeding
+    //esp_task_wdt_reset(); // watchdog feeding
 
     Serial.println("MQTT connecting");
 
     if(client.connect("lx100")){
       Serial.println("MQTT connected");
+
+      leds[0] = CRGB::Green;
+      FastLED.show();
+
       client.subscribe(subTopic);
       //client.publish("lx100/test/pub","online");
       MQTT_Relays();
@@ -634,7 +777,7 @@ void startAP(){
     if(value == "reset"){
       server.send(200,"text/plain","ok");
       
-      const char* namespaces[] = {"WiFiconfig","RelayStorage","Storage0","I2C_BUS","ModCount","ExIO","Modbus_auto","I2C_auto","Storage_1","hasIIC","has485"};
+      const char* namespaces[] = {"WiFiconfig","RelayStorage","Storage0","I2C_BUS","ModCount","ExIO","Modbus_auto","I2C_auto","Storage_1","hasIIC","has485","OWdata"};
       for(const char* ns : namespaces){
         pref.begin(ns,false);
         pref.clear();
@@ -891,6 +1034,30 @@ void startAP(){
       server.send(204);
   });
   server.on("/modbus_automation",HTTP_POST,GetModbusAutomation);
+
+  server.on("/readOW",HTTP_OPTIONS,[](){
+      server.sendHeader("Access-Control-Allow-Origin", "*");
+      server.sendHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
+      server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+      server.send(204);    
+  });
+  server.on("/readOW",HTTP_GET,HTTP_OW_read);
+
+  server.on("/getOWauto",HTTP_OPTIONS,[](){
+      server.sendHeader("Access-Control-Allow-Origin", "*");
+      server.sendHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
+      server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+      server.send(204);    
+  });
+  server.on("/getOWauto",HTTP_POST,getOWauto);
+
+  server.on("/OWconfig",HTTP_OPTIONS,[](){
+      server.sendHeader("Access-Control-Allow-Origin", "*");
+      server.sendHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
+      server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+      server.send(204); 
+  });
+  server.on("/OWconfig",HTTP_GET,sendOWconfig_HTTP);
 
   server.begin();
 
@@ -1369,7 +1536,7 @@ void RunIIcAutomation(){
         digitalWrite(array_1[i],HIGH);
         *RelayOUT[i] = HIGH;
       }
-      else if(BUS_1_relay == array_1[i] && BUS_1_thresh == thresh_1 && !array_0[i]){
+      else if(BUS_1_relay == array_1[i] && BUS_1_thresh >= thresh_1 && !array_0[i]){
         digitalWrite(array_1[i],LOW);
         *RelayOUT[i] = LOW;
       }      
@@ -1380,7 +1547,7 @@ void RunIIcAutomation(){
         digitalWrite(array_1[i],HIGH);
         *RelayOUT[i] = HIGH;
       }
-      else if(BUS_1_relay == array_1[i] && BUS_1_thresh == thresh_1 and !array_0[i]){
+      else if(BUS_1_relay == array_1[i] && BUS_1_thresh <= thresh_1 and !array_0[i]){
         digitalWrite(array_1[i],LOW);
         *RelayOUT[i] = LOW;
       }      
@@ -1394,7 +1561,7 @@ void RunIIcAutomation(){
         digitalWrite(array_1[i],HIGH);
         *RelayOUT[i] = HIGH;
       }
-      else if(BUS_2_relay == array_1[i] && BUS_2_thresh == thresh_2 && !array_0[i]){
+      else if(BUS_2_relay == array_1[i] && BUS_2_thresh >= thresh_2 && !array_0[i]){
         digitalWrite(array_1[i],LOW);
         *RelayOUT[i] = LOW;
       }
@@ -1405,7 +1572,7 @@ void RunIIcAutomation(){
         digitalWrite(array_1[i],HIGH);
         *RelayOUT[i] = HIGH;
       }
-      else if(BUS_2_relay == array_1[i] && BUS_2_thresh == thresh_2 && !array_0[i]){
+      else if(BUS_2_relay == array_1[i] && BUS_2_thresh <= thresh_2 && !array_0[i]){
         digitalWrite(array_1[i],LOW);
         *RelayOUT[i] = LOW;
       }
@@ -1481,7 +1648,7 @@ void Modbus(){
 
   for(int id = 2; id <= (count+1); id++){
 
-    esp_task_wdt_reset(); // watchdog feeding
+    //esp_task_wdt_reset(); // watchdog feeding
     //if(id >=20) break;
 
     node.begin(id,Serial1);
@@ -1575,21 +1742,21 @@ void RunModbusAutomation(){
         if(condition == "above"){ // check condition
           if(metric == "temp"){ // check metric
             if(thresh < currentTemp  && !array_0[i]){ digitalWrite(array_1[i],HIGH); *RelayOUT[i] = HIGH; }
-            else if(thresh == currentTemp  && !array_0[i]){ digitalWrite(array_1[i],LOW); *RelayOUT[i] = LOW; }
+            else if(thresh >= currentTemp  && !array_0[i]){ digitalWrite(array_1[i],LOW); *RelayOUT[i] = LOW; }
           }
           else if(metric == "hum"){
             if(thresh < currentHum  && !array_0[i]) { digitalWrite(array_1[i],HIGH); *RelayOUT[i] = HIGH; }
-            else if(thresh == currentHum  && !array_0[i]){digitalWrite(array_1[i],LOW); *RelayOUT[i] = LOW; }
+            else if(thresh >= currentHum  && !array_0[i]){digitalWrite(array_1[i],LOW); *RelayOUT[i] = LOW; }
           }
         }
         else if(condition == "below"){
           if(metric == "temp"){ // check metric
             if(thresh > currentTemp && !array_0[i]){ digitalWrite(array_1[i],HIGH); *RelayOUT[i] = HIGH;}
-            else if(thresh == currentTemp  && !array_0[i]){ digitalWrite(array_1[i],LOW); *RelayOUT[i] = LOW;}
+            else if(thresh <= currentTemp  && !array_0[i]){ digitalWrite(array_1[i],LOW); *RelayOUT[i] = LOW;}
           }
           else if(metric == "hum"){
-            if(thresh < currentHum  && !array_0[i]) { digitalWrite(array_1[i],HIGH); *RelayOUT[i] = HIGH;}
-            else if(thresh == currentHum  && !array_0[i]){ digitalWrite(array_1[i],LOW); *RelayOUT[i] = LOW;}
+            if(thresh > currentHum  && !array_0[i]) { digitalWrite(array_1[i],HIGH); *RelayOUT[i] = HIGH;}
+            else if(thresh <= currentHum  && !array_0[i]){ digitalWrite(array_1[i],LOW); *RelayOUT[i] = LOW;}
           }          
         }
         break;
@@ -1606,6 +1773,8 @@ void updateTopic(){
   snprintf(pubIICenv,100,"lx100/%s/iic_env",MAC);
   snprintf(pubIICconfig,100,"lx100/%s/iic_config",MAC);
   snprintf(pubModenv,100,"lx100/%s/modbus_env",MAC);
+  snprintf(pubOWenv,100,"lx100/%s/OWenv",MAC);
+  snprintf(pubOWconfig,100,"lx100/%s/OWconfig",MAC);
 }
 
 void rstBTN(){
@@ -1621,7 +1790,7 @@ void rstBTN(){
 
   
     if(pressDuration >= 5000){
-        const char* namespaces[] = {"WiFiconfig","RelayStorage","Storage0","I2C_BUS","ModCount","ExIO","Modbus_auto","I2C_auto","Storage_1","hasIIC","has485"};
+        const char* namespaces[] = {"WiFiconfig","RelayStorage","Storage0","I2C_BUS","ModCount","ExIO","Modbus_auto","I2C_auto","Storage_1","hasIIC","has485","OWdata"};
         for(const char* ns : namespaces){
           pref.begin(ns,false);
           pref.clear();
@@ -1638,12 +1807,135 @@ void rstBTN(){
 
 }
 
+void readOnewire(){
+
+  JsonDocument doc;
+
+  if(isDSB){
+    sensor.requestTemperatures();
+    TempC = sensor.getTempCByIndex(0);
+    TempF = sensor.getTempFByIndex(0);
+    //Serial.println(TempC);
+    //Serial.println(TempF);
+    doc["TempC"] = TempC;
+    doc["TempF"] = TempF;
+  }
+
+  serializeJson(doc,OWsendingJSON);
+  serializeJson(doc,OWsendingBuffer);
+}
+
+void HTTP_OW_read(){
+  //readOnewire();
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200,"application/json",OWsendingJSON);
+}
+
+void getOWauto(){
+  GETowJsonAuto = server.arg("plain");
+  saveOWauto();
+  runOWauto();
+
+  if(WiFi.status() == WL_CONNECTED && client.connected()){
+    sendOWconfig_MQTT();
+  }
+
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200,"text/plain","ok");
+}
+
+void saveOWauto(){
+  JsonDocument doc;
+  DeserializationError error = deserializeJson(doc,GETowJsonAuto);
+
+  OWtempRange = doc["tempRange"];
+  OWrelay = doc["relay"];
+  OWcondition = doc["condition"].as<String>();
+
+  pref.begin("OWdata",false);
+  pref.putInt("tempRange",OWtempRange);
+  pref.putInt("relay",OWrelay);
+  pref.putString("condition",OWcondition);
+  pref.end();
+}
+
+void getSavedOW(){
+
+  JsonDocument doc;
+
+  /*JsonDocument doc;
+  doc["tempRange"] = OWtempRange;
+  doc["OWrelay"] = OWrelay;
+  doc["OWcondition"] = OWcondition;*/
+
+  if(isDSB){ // if sensor is connected 
+    pref.begin("OWdata",true);
+    OWtempRange = pref.getInt("tempRange");
+    OWrelay = pref.getInt("relay");
+    OWcondition = pref.getString("condition");
+    pref.end();
+
+    JsonObject owObj = doc["OW"].to<JsonObject>();
+    owObj["OW_relay"] = OWrelay;
+    owObj["OW_thresh"] = OWtempRange;
+    owObj["OW_Condition"] = OWcondition;
+  }
+
+
+  serializeJson(doc,OWconfigJson);
+  serializeJson(doc,OWconfigBuffer);
+}
+
+void sendOWconfig_HTTP(){
+  getSavedOW();
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200,"application/json",OWconfigJson);
+}
+
+void runOWauto(){
+
+  int array_1[4] = {1,2,4,5};
+  bool* RelayOUT[4] = {&RelayOUT_1,&RelayOUT_2,&RelayOUT_3,&RelayOUT_4}; 
+
+  for(int i = 0; i < 4; i++){
+    if(OWcondition == "above"){
+      if(OWtempRange < TempC && OWrelay == array_1[i] && !array_0[i]){
+        digitalWrite(array_1[i],HIGH);
+        *RelayOUT[i] = HIGH;
+      }
+      else if(OWtempRange >= TempC && OWrelay == array_1[i] && !array_0[i]){
+        digitalWrite(array_1[i],LOW);
+        *RelayOUT[i] = LOW;     
+      }
+    }
+    if(OWcondition == "below"){
+      if(OWtempRange > TempC && OWrelay == array_1[i] && !array_0[i]){
+        digitalWrite(array_1[i],HIGH);
+        *RelayOUT[i] = HIGH;
+      }
+      else if(OWtempRange <= TempC && OWrelay == array_1[i] && !array_0[i]){
+        digitalWrite(array_1[i],LOW);
+        *RelayOUT[i] = LOW;     
+      }
+    }
+  }
+
+}
 
 // mqtt unique ID ( esp MAC address ) - Done
 // reset switch - Done
 // OTA - Done
-// watchdog - Done
-// 1 wire
+// watchdog - Done (issue)
+// 1 wire - Done
+// LED status - Done
 // RS485 config data sending
+// blocking webdashboard by mqtt when no internet 
+
+// can use with custom broker ( optional )
+
+/* 1 wire - ditect if sensor is conencted or not
+            if sensor is connected assign data, send data
+            show "Controlled by OW" in webdashboard (if sensor is connected - if(isDSB) in getSavedOW)
+ */
 
 //v 1.0.0

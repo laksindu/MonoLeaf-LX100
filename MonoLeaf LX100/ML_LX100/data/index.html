@@ -18,7 +18,7 @@
       --accent-blue: #2563eb;
       --accent-green: #10b981;
       --accent-purple: #8b5cf6;
-      --accent-amber: #f59e0b;
+      --accent-amber: #10b981;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: Arial, sans-serif; }
@@ -252,11 +252,11 @@
   <sidebar>
     <div class="brand-header">MonoLeaf LX100</div>
     <ul class="nav-links">
-      <li class="active" onclick="switchTab('tab-control')">Relays & Switches</li>
-      <li onclick="switchTab('tab-i2c')">I2C Scanner</li>
+      <li class="active" onclick="switchTab('tab-control')">Relays & Inputs</li>
+      <li onclick="switchTab('tab-i2c')">I2C Sensors</li>
       <li onclick="switchTab('tab-io')">6 CH Digital I/O</li>
-      <li onclick="switchTab('tab-comms')">UART & Modbus</li>
-      <li onclick="switchTab('tab-onewire')">1 Wire Bus</li>
+      <li onclick="switchTab('tab-comms')">Modbus RS485</li>
+      <li onclick="switchTab('tab-onewire')">1 Wire</li>
       <li onclick="switchTab('tab-system')">System</li>
     </ul>
   </sidebar>
@@ -264,7 +264,7 @@
   <!-- Main Content Body -->
   <main>
     <header>
-      <div class="header-title" id="page-title">Relays & Inbuilt Switches</div>
+      <div class="header-title" id="page-title">Relays & Inputs</div>
       <button class="btn" onclick="connectWiFi()">Connect WiFi</button>
     </header>
 
@@ -317,7 +317,7 @@
       </div>
 
       <div class="card">
-        <div class="card-title">4 Inbuilt Switches Configuration</div>
+        <div class="card-title">4 Inputs Configuration</div>
         <table class="data-table">
           <thead>
             <tr><th>Switch</th><th>Type</th><th>Output Trigger</th></tr>
@@ -403,7 +403,7 @@
     <div id="tab-comms" class="tab-content">
       <div class="card">
         <div class="card-title">
-          <span>Modbus Sensors Monitor & Automation</span>
+          <span>Sensors Monitor & Automation</span>
           <div>
             <button class="btn" style="padding: 6px 12px; font-size: 11px; margin-right: 6px;" onclick="saveComms()">Add new</button>
             <button class="btn" style="padding: 6px 12px; font-size: 11px;" onclick="saveAllModbusAutomations()">Save Modbus Automations</button>
@@ -418,16 +418,46 @@
     <!-- TAB 5: 1-Wire Bus -->
     <div id="tab-onewire" class="tab-content">
       <div class="card">
-        <div class="card-title">1-Wire Bus (2 Custom Ports)</div>
-        <table class="data-table">
-          <thead>
-            <tr><th>Port</th><th>Connected ROM Address</th><th>Status</th></tr>
-          </thead>
-          <tbody>
-            <tr><td>Port 1</td><td>28AA123456780001</td><td>Active</td></tr>
-            <tr><td>Port 2</td><td>No Device</td><td>Idle</td></tr>
-          </tbody>
-        </table>
+
+        <div id="isDSB" style="display: block;">
+            <span>connect ds18b20 sensor</span>
+        </div>
+
+        <div id="ds18b20-ui" style="display: none;">
+          <div class="card-title">
+            <span>Sensors Monitor & Automation</span>
+          </div>
+          <div class="sensor-metric-card">
+            <div class="metric-row">
+              <span class="metric-label">TEMPERATURE (°C)</span>
+              <span class="metric-value" id="ds18b20-tempc" style="color: #ffffff;">-- °C</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">TEMPERATURE (°F)</span>
+              <span class="metric-value" id="ds18b20-tempf" style="color: #ffffff;">-- °F</span>
+            </div>
+            <div class="automation-section">
+              <div class="automation-title">Relay Automation Trigger</div>
+              <div class="inline-group">
+                <select id="ow-automation-relay" style="flex: 1.2;">
+                  <option value="0">None (Disabled)</option>
+                  <option value="1">Relay 1</option>
+                  <option value="2">Relay 2</option>
+                  <option value="4">Relay 3</option>
+                  <option value="5">Relay 4</option>
+                </select>
+                <select id="ow-automation-cond" style="flex: 1;">
+                  <option value="above">When Above</option>
+                  <option value="below">When Below</option>
+                </select>
+              </div>
+              <div class="inline-group">
+                <input type="number" step="0.5" id="ow-automation-thresh" value="33" placeholder="Temperature range (°C)" style="flex: 1.4;">
+                <button class="btn" style="padding: 6px 12px; font-size: 11px; flex: 0.8;" onclick="saveOWAutomation()">Save</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -471,11 +501,11 @@
       event.currentTarget.classList.add('active');
 
       var titles = {
-        'tab-control': 'Relays & Inbuilt Switches',
-        'tab-i2c': 'I2C 2 Port Auto-Scanner',
+        'tab-control': 'Relays & Inputs',
+        'tab-i2c': 'I2C 2 Port Scanner',
         'tab-io': '6 Channel Digital I/O Expansion',
-        'tab-comms': 'UART & Modbus RS 485 Config',
-        'tab-onewire': '1 Wire Custom Ports',
+        'tab-comms': 'RS 485 XY MDO2',
+        'tab-onewire': 'DS18B20',
         'tab-system': 'System Diagnostics'
       };
       document.getElementById('page-title').innerText = titles[tabId];
@@ -1029,6 +1059,7 @@
 
       getToggleExData();
       getAutomationConfig();
+      getOWConfig();
     };
 
     function editRelayName(id) {
@@ -1431,6 +1462,111 @@
     }
 
     getVersion()
+
+function getOWConfig(){
+      fetch('/OWconfig')
+        .then(function(res){ return res.json(); })
+        .then(function(data){
+          if (!data) return;
+          console.log("Fetched DS18B20 Automation Config from ESP32:", data);
+
+          let owObj = data.OW || data;
+          let relayVal = (owObj.OW_relay !== undefined) ? owObj.OW_relay : owObj.relay;
+          let threshVal = (owObj.OW_thresh !== undefined) ? owObj.OW_thresh : owObj.tempRange;
+          let condVal = (owObj.OW_Condition !== undefined) ? owObj.OW_Condition : owObj.condition;
+
+          let relayEl = document.getElementById('ow-automation-relay');
+          let condEl = document.getElementById('ow-automation-cond');
+          let threshEl = document.getElementById('ow-automation-thresh');
+
+          if (relayVal !== undefined) {
+            let rId = parseInt(relayVal) || 0;
+            if (rId > 0) {
+              savedAutomationsState['OW'] = { relay: rId };
+            } else {
+              delete savedAutomationsState['OW'];
+            }
+            if (relayEl) relayEl.value = String(rId);
+          }
+
+          if (condEl && condVal) condEl.value = String(condVal).toLowerCase();
+          if (threshEl && threshVal !== undefined) threshEl.value = threshVal;
+
+          updateRelayControlIndicator();
+        })
+        .catch(function(err){
+          console.error("Get OW config error:", err);
+        });
+    }
+
+  function saveOWAutomation(){
+        let relayEl = document.getElementById('ow-automation-relay');
+        let condEl = document.getElementById('ow-automation-cond');
+        let threshEl = document.getElementById('ow-automation-thresh');
+
+        let rId = relayEl ? (parseInt(relayEl.value) || 0) : 0;
+
+        let payload = {
+          tempRange: threshEl ? (parseFloat(threshEl.value) || 0) : 0,
+          relay: rId,
+          condition: condEl ? condEl.value : 'above'
+        };
+
+        if (rId > 0) {
+          savedAutomationsState['OW'] = { relay: rId };
+        } else {
+          delete savedAutomationsState['OW'];
+        }
+        updateRelayControlIndicator();
+
+        console.log("Sending DS18B20 Automation JSON Payload:", payload);
+
+        fetch('/getOWauto', {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: JSON.stringify(payload)
+        })
+        .then(function(res){ return res.text(); })
+        .then(function(data){ alert("DS18B20 automation rule saved successfully!"); })
+        .catch(function(err){ alert("DS18B20 automation rule saved (Sandbox / Offline mode)."); });
+      }
+
+    function getOWread(){
+      let ui = document.getElementById('ds18b20-ui');
+      let tempCEl = document.getElementById('ds18b20-tempc');
+      let tempFEl = document.getElementById('ds18b20-tempf');
+      let conuiEL = document.getElementById('isDSB');
+
+      fetch('/readOW')
+      .then(function(res){
+        return res.text();
+      })
+      .then(function(rawText){
+        let data;
+        try {
+          data = JSON.parse(rawText);
+        } catch (e) {
+          if (ui) ui.style.display = 'none';
+          return;
+        }
+
+        if (!data || typeof data !== 'object' || Array.isArray(data) || (data.TempC === undefined && data.TempF === undefined)) {
+          if (ui) ui.style.display = 'none';
+          return;
+        }
+
+        console.log(data);
+        if (ui) ui.style.display = 'block';
+        if (ui) conuiEL.style.display = 'none'
+        if (tempCEl && data.TempC !== undefined) tempCEl.innerText = data.TempC + ' °C';
+        if (tempFEl && data.TempF !== undefined) tempFEl.innerText = data.TempF + ' °F';
+      })
+      .catch(function(){
+        if (ui) ui.style.display = 'none';
+      });
+    }
+
+    setInterval(getOWread,2000);
   </script>
 </body>
 </html>
